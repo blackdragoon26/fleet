@@ -1,0 +1,13 @@
+[Unit]
+Description=Fleet dashboard collector
+
+[Service]
+Type=simple
+WorkingDirectory=%h/fleet-dev
+EnvironmentFile=%h/.config/fleet/collector.env
+ExecStart=/usr/bin/python3 -u %h/fleet-dev/collector.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

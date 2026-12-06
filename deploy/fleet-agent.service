@@ -1,0 +1,13 @@
+[Unit]
+Description=Fleet metrics agent
+
+[Service]
+Type=simple
+WorkingDirectory=%h/fleet-dev
+EnvironmentFile=%h/.config/fleet/agent.env
+ExecStart=/usr/bin/python3 -u %h/fleet-dev/agent.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
