@@ -25,13 +25,18 @@ Open `http://127.0.0.1:8787/` and enter the token. The browser remembers a succe
 | `GET /` | Dashboard HTML |
 | `GET /api/nodes` | `{"nodes": [...], "now": ...}` with the latest report per host, plus `last_seen` and `stale` on each node |
 | `GET /api/history?host=NAME` | `{"hostname": "NAME", "samples": [...]}` with up to 60 reports in arrival order, each with a collector `last_seen` timestamp in Unix seconds |
+| `GET /api/agents` | `{"snapshots": [...], "now": ...}` with the latest agent-fleet snapshot per host sorted by hostname, plus `received` (Unix seconds) and `stale` (after 30 seconds) |
 | `POST /report` | Accepts a JSON metrics report and returns `{"ok": true}` |
+| `POST /report-agents` | Accepts a JSON agent-fleet snapshot (`kind: "agent-fleets"`, non-empty string `hostname`, list `fleets`), up to 1 MiB (`1048576` bytes), and returns `{"ok": true}` |
 
-When the collector has a token, send it as a `token` query parameter on the API and report routes. An absent or invalid token returns HTTP `401`. History requires a nonempty `host` parameter and returns HTTP `400` if it is missing. For a host with no reports, `samples` is an empty array. The latest report and history are kept in memory and reset on collector restart.
+When the collector has a token, send it as a `token` query parameter on all API and report routes (`/api/nodes`, `/api/history`, `/api/agents`, `/report`, and `/report-agents`). An absent or invalid token returns HTTP `401`. History requires a nonempty `host` parameter and returns HTTP `400` if it is missing. For a host with no reports, `samples` is an empty array.
+
+Agent-fleet snapshots are posted by `tools/fleet/agent_reporter.py` in the Myprod repo and stored separately from node metrics (they never appear in `/api/nodes` or `/api/history`). Requests to `/report-agents` with `Content-Length` exceeding `1048576` bytes (1 MiB) are discarded and rejected with HTTP `413`; malformed or invalid snapshots return HTTP `400`. Node metrics, history, and agent-fleet snapshots are kept in memory and reset on collector restart.
 
 ```sh
 curl --get --data-urlencode 'token=your-token' http://127.0.0.1:8787/api/nodes
 curl --get --data-urlencode 'token=your-token' --data-urlencode 'host=my-host' http://127.0.0.1:8787/api/history
+curl --get --data-urlencode 'token=your-token' http://127.0.0.1:8787/api/agents
 ```
 
 ## Deployment

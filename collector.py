@@ -2,7 +2,11 @@
 """Fleet dashboard collector (Python stdlib only).
 
 Nodes POST metrics to /report. The dashboard reads /api/nodes and /api/history.
-When FLEET_TOKEN is set, API and report requests must carry ?token=<value>.
+Agent-fleet reporters (tools/fleet/agent_reporter.py in the Myprod repo) POST
+snapshots (max 1048576 bytes / 1 MiB; HTTP 413 if exceeded) to /report-agents,
+and clients read the latest per-host snapshots from /api/agents (stale after
+30s). When FLEET_TOKEN is set, all API and report requests (/api/nodes,
+/api/history, /api/agents, /report, /report-agents) must carry ?token=<value>.
 Run the collector on a private network.
 
 Run:  FLEET_TOKEN=yoursecret python3 collector.py
@@ -20,9 +24,12 @@ TOKEN = os.environ.get("FLEET_TOKEN", "")
 PORT = int(os.environ.get("FLEET_PORT", "8787"))
 STALE_AFTER = 15.0  # seconds without a report => node shown as stale
 HISTORY_LIMIT = 60
+AGENTS_STALE_AFTER = 30.0  # seconds without a report => agent snapshot shown as stale
+AGENTS_MAX_BYTES = 1048576  # 1 MiB max body size for /report-agents
 
 _lock = threading.Lock()
 _nodes = {}  # hostname -> deque of (received time, metrics)
+_agents = {}  # hostname -> (received time, snapshot)
 
 
 def _authed(qs):
@@ -247,7 +254,7 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/":
             self._send(200, INDEX_HTML, "text/html; charset=utf-8")
             return
-        if u.path in ("/api/nodes", "/api/history"):
+        if u.path in ("/api/nodes", "/api/history", "/api/agents"):
             if not _authed(qs):
                 self._send(401, json.dumps({"error": "unauthorized"}))
                 return
@@ -259,6 +266,14 @@ class H(BaseHTTPRequestHandler):
                     seen, metrics = samples[-1]
                     out.append({**metrics, "last_seen": seen, "stale": now - seen > STALE_AFTER})
             self._send(200, json.dumps({"nodes": out, "now": now}))
+            return
+        if u.path == "/api/agents":
+            now = time.time()
+            with _lock:
+                out = []
+                for _, (received, snap) in sorted(_agents.items()):
+                    out.append({**snap, "received": received, "stale": now - received > AGENTS_STALE_AFTER})
+            self._send(200, json.dumps({"snapshots": out, "now": now}))
             return
         if u.path == "/api/history":
             host = qs.get("host", [""])[0]
@@ -272,14 +287,57 @@ class H(BaseHTTPRequestHandler):
             return
         self._send(404, json.dumps({"error": "not found"}))
 
+    def _handle_report_agents(self):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send(400, json.dumps({"error": "invalid content-length"}))
+            return
+        if n < 0:
+            self._send(400, json.dumps({"error": "invalid content-length"}))
+            return
+        if n > AGENTS_MAX_BYTES:
+            remaining = n
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65536))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            self._send(413, json.dumps({"error": "payload too large"}))
+            return
+        try:
+            payload = json.loads(self.rfile.read(n))
+        except (ValueError, UnicodeDecodeError):
+            self._send(400, json.dumps({"error": "invalid json"}))
+            return
+        if not isinstance(payload, dict):
+            self._send(400, json.dumps({"error": "expected json object"}))
+            return
+        if payload.get("kind") != "agent-fleets":
+            self._send(400, json.dumps({"error": "invalid kind"}))
+            return
+        host = payload.get("hostname")
+        if not isinstance(host, str) or not host.strip():
+            self._send(400, json.dumps({"error": "invalid hostname"}))
+            return
+        if not isinstance(payload.get("fleets"), list):
+            self._send(400, json.dumps({"error": "invalid fleets"}))
+            return
+        with _lock:
+            _agents[host] = (time.time(), payload)
+        self._send(200, json.dumps({"ok": True}))
+
     def do_POST(self):
         u = urlparse(self.path)
         qs = parse_qs(u.query)
-        if u.path != "/report":
+        if u.path not in ("/report", "/report-agents"):
             self._send(404, json.dumps({"error": "not found"}))
             return
         if not _authed(qs):
             self._send(401, json.dumps({"error": "unauthorized"}))
+            return
+        if u.path == "/report-agents":
+            self._handle_report_agents()
             return
         try:
             n = int(self.headers.get("Content-Length", "0"))
