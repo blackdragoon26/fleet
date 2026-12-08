@@ -6,14 +6,20 @@ Agent-fleet reporters (tools/fleet/agent_reporter.py in the Myprod repo) POST
 snapshots (max 1048576 bytes / 1 MiB; HTTP 413 if exceeded) to /report-agents,
 and clients read the latest per-host snapshots from /api/agents (stale after
 30s). When FLEET_TOKEN is set, all API and report requests (/api/nodes,
-/api/history, /api/agents, /report, /report-agents) must carry ?token=<value>.
+/api/history, /api/agents, /report, /report-agents) must carry ?token=<value>
+or Authorization: Bearer <value>. Optional FLEET_REPORT_TOKENS_FILE loads
+per-host sha256-hashed Bearer tokens scoped to POST /report-agents.
 Run the collector on a private network.
 
 Run:  FLEET_TOKEN=yoursecret python3 collector.py
 Open: http://<host>:8787/?token=yoursecret
 """
+import hashlib
+import hmac
 import json
 import os
+import stat
+import sys
 import threading
 import time
 from collections import deque
@@ -21,19 +27,134 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
 TOKEN = os.environ.get("FLEET_TOKEN", "")
+REPORT_TOKENS_FILE = os.environ.get("FLEET_REPORT_TOKENS_FILE", "")
 PORT = int(os.environ.get("FLEET_PORT", "8787"))
 STALE_AFTER = 15.0  # seconds without a report => node shown as stale
 HISTORY_LIMIT = 60
 AGENTS_STALE_AFTER = 30.0  # seconds without a report => agent snapshot shown as stale
 AGENTS_MAX_BYTES = 1048576  # 1 MiB max body size for /report-agents
+_HEX_CHARS = frozenset("0123456789abcdef")
 
 _lock = threading.Lock()
 _nodes = {}  # hostname -> deque of (received time, metrics)
 _agents = {}  # hostname -> (received time, snapshot)
 
 
-def _authed(qs):
-    return not TOKEN or qs.get("token", [""])[0] == TOKEN
+def _load_report_tokens(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        sys.exit(f"collector: cannot read FLEET_REPORT_TOKENS_FILE {path}")
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(f"collector: FLEET_REPORT_TOKENS_FILE {path} is not a regular file")
+    if st.st_mode & 0o077:
+        sys.exit(f"collector: FLEET_REPORT_TOKENS_FILE {path} must not be accessible to group or other")
+    entries = []
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            fst = os.fstat(f.fileno())
+            if not stat.S_ISREG(fst.st_mode) or (fst.st_mode & 0o077):
+                sys.exit(f"collector: FLEET_REPORT_TOKENS_FILE {path} must not be accessible to group or other")
+            for lineno, raw in enumerate(f, 1):
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) != 2:
+                    sys.exit(f"collector: invalid entry on line {lineno} of {path}")
+                host, digest = parts[0], parts[1].lower()
+                if len(digest) != 64 or any(c not in _HEX_CHARS for c in digest):
+                    sys.exit(f"collector: invalid entry on line {lineno} of {path}")
+                entries.append((host, digest.encode("ascii")))
+    except (OSError, UnicodeDecodeError):
+        sys.exit(f"collector: cannot read FLEET_REPORT_TOKENS_FILE {path}")
+    return entries
+
+
+_report_tokens = _load_report_tokens(REPORT_TOKENS_FILE) if REPORT_TOKENS_FILE else []
+
+
+def _const_eq(a, b):
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _bearer_token(headers):
+    if hasattr(headers, "get_all"):
+        vals = headers.get_all("Authorization")
+    else:
+        v = headers.get("Authorization")
+        vals = [v] if v is not None else None
+    if not vals:
+        return False, None
+    if len(vals) != 1:
+        return True, None
+    scheme, sep, rest = vals[0].strip().partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return True, None
+    tok = rest.strip()
+    return True, (tok if tok else None)
+
+
+def _match_report_token(tok):
+    if not _report_tokens or not tok:
+        return None
+    digest = hashlib.sha256(tok.encode("utf-8")).hexdigest().encode("ascii")
+    matched = None
+    for host, expected in _report_tokens:
+        if hmac.compare_digest(digest, expected):
+            matched = host
+    return matched
+
+
+def _is_report_token_request(qs, headers):
+    if not _report_tokens:
+        return False
+    has_auth, bearer = _bearer_token(headers)
+    if has_auth:
+        if TOKEN and bearer and _const_eq(bearer, TOKEN):
+            return False
+        return _match_report_token(bearer) is not None
+    qtok = qs.get("token", [""])[0]
+    if TOKEN and qtok and _const_eq(qtok, TOKEN):
+        return False
+    return _match_report_token(qtok) is not None
+
+
+def _authed(qs, headers=None):
+    has_auth, bearer = _bearer_token(headers) if headers is not None else (False, None)
+    qtok = qs.get("token", [""])[0]
+    if has_auth:
+        if TOKEN:
+            return bool(bearer and _const_eq(bearer, TOKEN))
+        if _report_tokens:
+            return False
+        return True
+    if not TOKEN:
+        if _report_tokens and _match_report_token(qtok) is not None:
+            return False
+        return True
+    return bool(qtok and _const_eq(qtok, TOKEN))
+
+
+def _auth_report_agents(qs, headers):
+    has_auth, bearer = _bearer_token(headers)
+    qtok = qs.get("token", [""])[0]
+    if has_auth:
+        if TOKEN and bearer and _const_eq(bearer, TOKEN):
+            return True, None
+        host = _match_report_token(bearer)
+        if host is not None:
+            return True, host
+        if not TOKEN and not _report_tokens:
+            return True, None
+        return False, None
+    if not TOKEN:
+        if _report_tokens and _match_report_token(qtok) is not None:
+            return False, None
+        return True, None
+    if qtok and _const_eq(qtok, TOKEN):
+        return True, None
+    return False, None
 
 
 INDEX_HTML = r"""<!doctype html>
@@ -251,11 +372,18 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         qs = parse_qs(u.query)
+        if _is_report_token_request(qs, self.headers):
+            self._send(401, json.dumps({"error": "unauthorized"}))
+            return
         if u.path == "/":
+            has_auth, _ = _bearer_token(self.headers)
+            if has_auth and not _authed(qs, self.headers):
+                self._send(401, json.dumps({"error": "unauthorized"}))
+                return
             self._send(200, INDEX_HTML, "text/html; charset=utf-8")
             return
         if u.path in ("/api/nodes", "/api/history", "/api/agents"):
-            if not _authed(qs):
+            if not _authed(qs, self.headers):
                 self._send(401, json.dumps({"error": "unauthorized"}))
                 return
         if u.path == "/api/nodes":
@@ -287,7 +415,7 @@ class H(BaseHTTPRequestHandler):
             return
         self._send(404, json.dumps({"error": "not found"}))
 
-    def _handle_report_agents(self):
+    def _handle_report_agents(self, allowed_host=None):
         try:
             n = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -320,6 +448,9 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(host, str) or not host.strip():
             self._send(400, json.dumps({"error": "invalid hostname"}))
             return
+        if allowed_host is not None and host != allowed_host:
+            self._send(403, json.dumps({"error": "forbidden"}))
+            return
         if not isinstance(payload.get("fleets"), list):
             self._send(400, json.dumps({"error": "invalid fleets"}))
             return
@@ -330,14 +461,21 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         qs = parse_qs(u.query)
-        if u.path not in ("/report", "/report-agents"):
-            self._send(404, json.dumps({"error": "not found"}))
+        if u.path == "/report-agents":
+            ok, allowed_host = _auth_report_agents(qs, self.headers)
+            if not ok:
+                self._send(401, json.dumps({"error": "unauthorized"}))
+                return
+            self._handle_report_agents(allowed_host)
             return
-        if not _authed(qs):
+        if _is_report_token_request(qs, self.headers):
             self._send(401, json.dumps({"error": "unauthorized"}))
             return
-        if u.path == "/report-agents":
-            self._handle_report_agents()
+        if u.path != "/report":
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        if not _authed(qs, self.headers):
+            self._send(401, json.dumps({"error": "unauthorized"}))
             return
         try:
             n = int(self.headers.get("Content-Length", "0"))

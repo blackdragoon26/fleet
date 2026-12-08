@@ -39,6 +39,19 @@ curl --get --data-urlencode 'token=your-token' --data-urlencode 'host=my-host' h
 curl --get --data-urlencode 'token=your-token' http://127.0.0.1:8787/api/agents
 ```
 
+### Bearer auth and per-host report tokens
+
+Every route that accepts `?token=<FLEET_TOKEN>` also accepts `Authorization: Bearer <FLEET_TOKEN>` with the same access.
+
+To grant a reporter write-only access for a single host on `POST /report-agents`, set `FLEET_REPORT_TOKENS_FILE` to a file readable only by its owner (mode `600`; the collector refuses to start if the file is missing or accessible to group or others). Each non-blank line not starting with `#` has the form `<hostname> <sha256-hex-of-token>`. Report tokens are accepted only via `Authorization: Bearer <token>` on `POST /report-agents` when the snapshot's `hostname` matches the entry; mismatched hostnames return HTTP `403`, and using a report token in `?token=` or on any other route returns HTTP `401`.
+
+```sh
+# Create a tokens file entry (mode 600)
+printf 'my-host %s\n' "$(printf '%s' 'host-secret' | sha256sum | awk '{print $1}')" > ~/.config/fleet/report-tokens
+chmod 600 ~/.config/fleet/report-tokens
+FLEET_TOKEN=your-token FLEET_REPORT_TOKENS_FILE=~/.config/fleet/report-tokens python3 collector.py
+```
+
 ## Deployment
 
 ### Linux with systemd
