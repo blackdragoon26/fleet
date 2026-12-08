@@ -112,3 +112,22 @@ With Python installed in Termux, run the agent in the foreground from this check
 ```sh
 COLLECTOR_URL=http://collector-host:8787 FLEET_TOKEN=your-token sh deploy/termux-agent.sh
 ```
+
+## herdr bridge
+
+`herdr_bridge.py` mirrors active headless fleet worker and review attempts from local `FLEET_HOME` SQLite databases (`fleet.db`) into a dedicated `fleet` workspace in `herdr`. For each active attempt (`ended IS NULL`) with a matching live log under `<home>/live/<provider>/`, it splits a pane named `<project>/<task_id> <role> <provider>`, follows the log with `tail -n 200 -F`, reports the provider and `working` status (`--source fleet-herdr-bridge`), and closes the pane once the attempt ends.
+
+Safety limits:
+- Every `fleet.db` is opened read-only and the bridge never reads log file contents or writes to any fleet home.
+- Only `workspace list/create` and `pane list/split/run/rename/report-agent/close` are ever called, with all `HERDR_*` environment variables stripped.
+- It operates strictly inside the workspace labelled `fleet` (created with `--no-focus` only when needed) and only mutates or closes panes it split itself; the root pane of `fleet` stays as an idle anchor.
+- It never touches any other workspace or pane, never renames or deletes workspaces, never invokes `server`, `session`, `machine`, or `agent` commands, and never sends input (`send-keys`, `send-text`, `agent prompt`, etc.) to any worker.
+
+Run from the checkout (defaults: `--home ~/.fleet --home ~/.fleet-phase3`, `--interval 10`, `--herdr herdr`, `--state ~/.local/state/fleet-herdr-bridge/state.json`):
+
+```sh
+python3 herdr_bridge.py [--home DIR]... [--interval SECONDS] [--once] [--herdr PATH] [--state FILE]
+```
+
+An optional systemd user unit is provided at `deploy/fleet-herdr-bridge.service` (not installed or started automatically).
+

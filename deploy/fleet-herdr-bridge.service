@@ -1,0 +1,13 @@
+[Unit]
+Description=Fleet herdr bridge
+
+[Service]
+Type=simple
+WorkingDirectory=%h/fleet-src
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 herdr_bridge.py
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
