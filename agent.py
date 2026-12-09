@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 
@@ -217,6 +218,140 @@ def top_procs(n=6):
         return []
 
 
+_OVERLAY_IFACE_PREFIXES = ("wg", "tailscale", "docker", "br-", "veth")
+
+
+def detect_primary_iface(route_path="/proc/net/route"):
+    """Return primary outbound NIC name from FLEET_EGRESS_IFACE or Linux route table."""
+    override = os.environ.get("FLEET_EGRESS_IFACE", "").strip()
+    if override:
+        return override
+    if IS_MAC and route_path == "/proc/net/route":
+        return None
+    text = _read(route_path) if route_path else ""
+    best_iface = None
+    best_metric = None
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 7:
+            continue
+        iface, dest = parts[0], parts[1]
+        if dest != "00000000":
+            continue
+        if iface == "lo" or iface.startswith(_OVERLAY_IFACE_PREFIXES):
+            continue
+        try:
+            metric = int(parts[6])
+        except ValueError:
+            continue
+        if best_metric is None or metric < best_metric:
+            best_metric = metric
+            best_iface = iface
+    return best_iface
+
+
+def read_iface_tx_bytes(iface):
+    """Read Linux sysfs tx_bytes counter for iface, or None if unavailable."""
+    if not iface or IS_MAC or "/" in str(iface):
+        return None
+    raw = _read(f"/sys/class/net/{iface}/statistics/tx_bytes").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+        return val if val >= 0 else None
+    except ValueError:
+        return None
+
+
+def _is_valid_tx(val):
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def update_monthly_usage(state_dir=None, now=None, tx_bytes=None, iface=None, host_uptime=None):
+    """Track and atomically persist reboot-safe monthly uptime hours and NIC egress bytes."""
+    now = time.time() if now is None else float(now)
+    month = time.strftime("%Y-%m", time.gmtime(now))
+    if not state_dir:
+        state_dir = os.environ.get("FLEET_STATE_DIR") or os.path.expanduser("~/.local/state/fleet")
+    state_path = os.path.join(state_dir, f"usage-{month}.json")
+
+    state = None
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict) and loaded.get("month") == month:
+            state = {
+                "month": month,
+                "tracked_since": float(loaded.get("tracked_since", now)),
+                "last_ts": float(loaded.get("last_ts", now)),
+                "uptime_hours_month": float(loaded.get("uptime_hours_month", 0.0)),
+                "last_tx": loaded.get("last_tx") if _is_valid_tx(loaded.get("last_tx")) else None,
+                "egress_bytes_month": int(loaded.get("egress_bytes_month", 0)),
+                "egress_iface": loaded.get("egress_iface", iface),
+            }
+    except Exception:
+        state = None
+
+    if state is None:
+        state = {
+            "month": month,
+            "tracked_since": now,
+            "last_ts": now,
+            "uptime_hours_month": 0.0,
+            "last_tx": tx_bytes if _is_valid_tx(tx_bytes) else None,
+            "egress_bytes_month": 0,
+            "egress_iface": iface,
+        }
+    else:
+        dt = max(0.0, now - float(state.get("last_ts", now)))
+        if host_uptime is not None and host_uptime >= 0:
+            dt = min(dt, float(host_uptime))
+        if dt > 0:
+            state["uptime_hours_month"] = float(state.get("uptime_hours_month", 0.0)) + dt / 3600.0
+            state["last_ts"] = now
+        if _is_valid_tx(tx_bytes):
+            prev_iface = state.get("egress_iface")
+            last_tx = state.get("last_tx")
+            if prev_iface is not None and iface is not None and prev_iface != iface:
+                delta = 0
+            elif _is_valid_tx(last_tx):
+                if tx_bytes >= last_tx:
+                    delta = tx_bytes - last_tx
+                else:
+                    delta = tx_bytes
+            else:
+                delta = 0
+            state["egress_bytes_month"] = int(state.get("egress_bytes_month", 0)) + delta
+            state["last_tx"] = tx_bytes
+            state["egress_iface"] = iface
+
+    tmp_path = None
+    try:
+        os.makedirs(state_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".usage-{month}.", suffix=".tmp", dir=state_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, state_path)
+        tmp_path = None
+    except OSError:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    return {
+        "month": state["month"],
+        "tracked_since": state["tracked_since"],
+        "uptime_hours_month": state["uptime_hours_month"],
+        "egress_bytes_month": state["egress_bytes_month"],
+        "egress_iface": state["egress_iface"],
+    }
+
+
 def collect():
     if IS_MAC:
         total, cores = cpu_mac()
@@ -225,18 +360,35 @@ def collect():
         total, cores = cpu_linux()
         mem_used, mem_total = mem_linux()
     du = shutil.disk_usage("/")
+    cpu_count = os.cpu_count() or len(cores) or 1
+    iface = detect_primary_iface()
+    tx = read_iface_tx_bytes(iface)
+    up = uptime_seconds()
+    monthly = update_monthly_usage(tx_bytes=tx, iface=iface, host_uptime=up)
     return {
         "hostname": socket.gethostname(),
         "os": platform.system() + " " + platform.release(),
+        "arch": platform.machine(),
+        "cpu_count": cpu_count,
         "cpu_total": total,
         "cpu_cores": cores,
         "mem_used": mem_used,
         "mem_total": mem_total,
         "disk_used": du.used,
         "disk_total": du.total,
-        "uptime": uptime_seconds(),
+        "uptime": up,
         "gpu": gpu_util(),
         "top": top_procs(),
+        "cost_guard": {
+            "month": monthly["month"],
+            "tracked_since": monthly["tracked_since"],
+            "ocpu_count": cpu_count,
+            "ram_gb": round(mem_total / (1024**3), 1),
+            "disk_gb": round(du.total / (1024**3), 1),
+            "uptime_hours_month": round(monthly["uptime_hours_month"], 3),
+            "egress_bytes_month": int(monthly["egress_bytes_month"]),
+            "egress_iface": monthly["egress_iface"],
+        },
     }
 
 
